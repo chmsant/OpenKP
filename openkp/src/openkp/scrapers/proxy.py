@@ -75,11 +75,18 @@ def fingerprint(subject_id: str) -> str:
 
 
 async def fetch_proxy_subjects(client: KaiserRequest) -> list[ProxySubject]:
-    response = await client.get(
-        PROXY_SWITCH_PATH,
+    # Since 2026-12-15 Kaiser may answer with a 302 to
+    # ProxySwitch/ProxySyncHeader instead of the JSON, so follow redirects.
+    response = await _get_following_same_host(
+        client,
+        f"https://{KP_HOST}{PROXY_SWITCH_PATH}",
         params={"noCache": f"{random.random()}"},
         headers={"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"},
     )
+    if response.is_redirect:
+        raise ProxyContextError(
+            "Kaiser redirected the chart list request without returning it. Nothing was read."
+        )
     response.raise_for_status()
     try:
         payload = response.json()
@@ -157,28 +164,38 @@ def _validated_switch_url(link_url: str, eid: str) -> str:
     return parsed.geturl()
 
 
-async def _get_following_same_host(client: KaiserRequest, url: str) -> int:
+async def _get_following_same_host(
+    client: KaiserRequest,
+    url: str,
+    *,
+    params: dict[str, str] | None = None,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
     """GET and follow up to MAX_REDIRECTS redirects, only on Kaiser's host.
+    Returns the last response, which is still a redirect if it gave up.
+    `params` go on the first request only, `headers` on every hop.
 
     Cookies set by each hop ride along to the next, like a browser. The
     switch needs this (live 2026-11-26): inside.asp sets proxy-context
     cookies and /mychartcn/Home/HandleRedirect only applies the switch when
-    it gets them back. These hop cookies are not persisted.
+    it gets them back. Keeping them past this call is the client's job
+    (`KaiserRequest(carry_cookies=True)`).
     """
     hop_cookies = httpx.Cookies()
     for _ in range(MAX_REDIRECTS + 1):
-        response = await client.get(url, extra_cookies=hop_cookies)
+        response = await client.get(url, params=params, headers=headers, extra_cookies=hop_cookies)
+        params = None  # a redirect's Location carries its own query
         for c in response.cookies.jar:
             hop_cookies.jar.set_cookie(c)
         if response.status_code not in (301, 302, 303, 307, 308):
-            return response.status_code
+            return response
         nxt = urlparse(urljoin(url, response.headers.get("Location", "")))
         if nxt.netloc != KP_HOST or nxt.scheme != "https":
             # Leaving Kaiser's host (for example to Ping) means the switch
             # didn't complete. Verification below will catch it.
-            return response.status_code
+            return response
         url = nxt.geturl()
-    return 0
+    return response
 
 
 async def switch_to(client: KaiserRequest, target: ProxySubject) -> None:

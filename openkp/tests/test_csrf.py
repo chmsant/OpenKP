@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
-from openkp.scrapers.csrf import CSRF_PATH, fetch_csrf_token
+from openkp.scrapers.csrf import CSRF_PATH, HOME_PATH, fetch_csrf_token
 
 _FAKE_REFERER = "https://healthy.kaiserpermanente.org/mychartcn/some/page"
 
@@ -93,11 +93,34 @@ async def test_fetch_csrf_token_passes_different_referer_per_caller():
 
 
 @pytest.mark.asyncio
+async def test_fetch_csrf_token_falls_back_to_home_page_when_endpoint_is_empty():
+    """Live shape 2026-12-15: CSRFToken answers 200 with an empty body, and
+    the Home page embeds the input."""
+    from openkp.scrapers.request import KaiserRequest
+
+    store = _make_store()
+    mock_client, p = _patch_http([
+        httpx.Response(200, text=""),
+        httpx.Response(200, text=f"<html><body>{_csrf_html('from-home')}</body></html>"),
+    ])
+    try:
+        token = await fetch_csrf_token(KaiserRequest(store), referer=_FAKE_REFERER)
+    finally:
+        p.stop()
+
+    assert token == "from-home"
+    assert mock_client.request.await_args_list[1].args[1].endswith(HOME_PATH)
+
+
+@pytest.mark.asyncio
 async def test_fetch_csrf_token_raises_when_input_missing():
     from openkp.scrapers.request import KaiserRequest
 
     store = _make_store()
-    _, p = _patch_http([httpx.Response(200, text="<div>no token here</div>")])
+    _, p = _patch_http([
+        httpx.Response(200, text=""),
+        httpx.Response(200, text="<div>no token here</div>"),
+    ])
     try:
         with pytest.raises(ValueError, match="CSRF token"):
             await fetch_csrf_token(KaiserRequest(store), referer=_FAKE_REFERER)

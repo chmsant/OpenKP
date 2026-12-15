@@ -256,7 +256,7 @@ async def test_pharmacy_medications_refuse_and_point_to_chart_list(proxy_env):
 
 
 def _wire_portal(monkeypatch, portal: FakePortal, store):
-    monkeypatch.setattr(mcp_server, "KaiserRequest", lambda s: portal)
+    monkeypatch.setattr(mcp_server, "KaiserRequest", lambda s, **kw: portal)
     monkeypatch.setattr(mcp_server, "SessionStore", lambda *a, **kw: store)
 
 
@@ -508,7 +508,7 @@ async def test_read_visit_notes_html_is_opt_in(monkeypatch, tmp_path, include_ht
     monkeypatch.setenv("KP_PASSWORD", "x")
     monkeypatch.setenv("OPENKP_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(mcp_server, "_get_session_store", lambda: SimpleNamespace(generation=1, data_dir=tmp_path))
-    monkeypatch.setattr(mcp_server, "KaiserRequest", lambda store: SimpleNamespace(session_store=store))
+    monkeypatch.setattr(mcp_server, "KaiserRequest", lambda store, **kw: SimpleNamespace(session_store=store))
     from openkp.scrapers.visit_notes import VisitNote, VisitNotesResponse
 
     async def fake_fetch(client, csn):
@@ -522,3 +522,76 @@ async def test_read_visit_notes_html_is_opt_in(monkeypatch, tmp_path, include_ht
     assert out["after_visit_summary"]["content_text"] == "avs"
     html = (out["notes"][0]["content_html"], out["after_visit_summary"]["content_html"])
     assert html == (("<p>text</p>", "<p>avs</p>") if include_html else (None, None))
+
+
+# --- ProxySwitch behind a redirect (live 2026-12-15) ---
+
+
+class SyncHeaderPortal(FakePortal):
+    """ProxySwitch answers 302 to ProxySyncHeader first. The redirect URL is
+    live, and so is the shape: ProxySyncHeader sets cookies and sends the
+    browser back to ProxySwitch."""
+
+    def __init__(self, sync_location=None, **kwargs):
+        super().__init__(**kwargs)
+        self.sync_location = sync_location
+
+    async def get(self, url, params=None, headers=None, extra_cookies=None):
+        req = httpx.Request("GET", url)
+        path = urlparse(url).path
+        synced = (extra_cookies or httpx.Cookies()).get("synced")
+        if path == "/mychartcn/ProxySwitch" and not synced:
+            self.calls.append(url)
+            location = self.sync_location or "/mychartcn/ProxySwitch/ProxySyncHeader?state=ProxySwitch%3fnoCache%3d0.5"
+            return httpx.Response(302, headers={"Location": location}, request=req)
+        if path == "/mychartcn/ProxySwitch/ProxySyncHeader":
+            self.calls.append(url)
+            assert params is None
+            return httpx.Response(302, request=req, headers=[
+                ("Location", "/mychartcn/ProxySwitch?noCache=0.5"),
+                ("Set-Cookie", "synced=1; Path=/mychartcn"),
+            ])
+        if path == "/mychartcn/ProxySwitch":
+            assert headers["Accept"] == "application/json"
+            url = KP + path
+        return await super().get(url, params=params, headers=headers, extra_cookies=extra_cookies)
+
+
+async def test_chart_list_follows_sync_header_redirect():
+    portal = SyncHeaderPortal()
+    target = await proxy.ensure_context(portal, ProxySelector(display_name="Female Example"))
+    assert target.id == portal.active == "WP-kid"
+
+
+@pytest.mark.parametrize("location", ["https://evil.example/x", "/mychartcn/ProxySwitch"])
+async def test_chart_list_redirect_off_host_or_loop_is_error(location):
+    portal = SyncHeaderPortal(sync_location=location)
+    with pytest.raises(ProxyContextError, match="redirected"):
+        await proxy.fetch_proxy_subjects(portal)
+    assert all(u.startswith(KP) for u in portal.calls)
+    assert len(portal.calls) <= proxy.MAX_REDIRECTS + 1
+
+
+@pytest.mark.parametrize("carry", [True, False])
+async def test_client_carries_cookies_only_when_asked(monkeypatch, carry):
+    from openkp.scrapers import request as request_mod
+
+    sent: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        sent.append(req.headers.get("cookie", ""))
+        return httpx.Response(200, headers={"Set-Cookie": "chart=kid; Path=/mychartcn"})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(request_mod.httpx, "AsyncClient",
+                        lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    cookies = [{"name": "chart", "value": "self", "domain": "healthy.kaiserpermanente.org", "path": "/mychartcn"}]
+
+    class Store:
+        async def get_session(self):
+            return SimpleNamespace(cookies=cookies, user_agent="ua")
+
+    client = request_mod.KaiserRequest(Store(), carry_cookies=carry)
+    await client.get("/mychartcn/a")
+    await client.post("/mychartcn/b")
+    assert sent == ["chart=self", "chart=kid" if carry else "chart=self"]

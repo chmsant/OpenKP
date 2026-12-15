@@ -25,6 +25,7 @@ import re
 from openkp.scrapers.request import KaiserRequest
 
 CSRF_PATH = "/mychartcn/Home/CSRFToken"
+HOME_PATH = "/mychartcn/Home"
 
 # Response HTML looks like: <input name="__RequestVerificationToken" value="..."/>
 _CSRF_INPUT_RE = re.compile(
@@ -54,6 +55,12 @@ async def fetch_csrf_token(client: KaiserRequest, referer: str) -> str:
     response = await client.get(CSRF_PATH, params=params, headers=headers)
     response.raise_for_status()
     match = _CSRF_INPUT_RE.search(response.text)
+    if not match:
+        # Since 2026-12-15 the endpoint has answered 200 with an empty body.
+        # Every full MyChart page still embeds the same hidden input.
+        response = await client.get(HOME_PATH, headers={"Accept": "text/html"})
+        response.raise_for_status()
+        match = _CSRF_INPUT_RE.search(response.text)
     if not match:
         raise ValueError("CSRF token input not found in response")
     return match.group(1)

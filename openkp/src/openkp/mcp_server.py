@@ -148,7 +148,7 @@ async def _proxy_read(fn: Callable[[KaiserRequest], Awaitable[T]]) -> T:
     cfg = load_config()
     with _allow_in_proxy():
         store = _get_session_store()
-        client = KaiserRequest(store)
+        client = KaiserRequest(store, carry_cookies=cfg.is_proxy)
         if not cfg.is_proxy:
             return await fn(client)
         target = await ensure_context(client, _selector(cfg))
