@@ -387,6 +387,61 @@ async def test_fetch_visit_notes_full_chain():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("list_grant", "validate_grant", "expected"),
+    [("GRANT-L", "GRANT-V", "GRANT-V"), ("GRANT-L", None, "GRANT-L"), (None, None, None)],
+)
+async def test_fetch_visit_notes_sends_report_grant(list_grant, validate_grant, expected):
+    """Kaiser refuses a note body without its reportGrant (live 2026-12-22)."""
+    from openkp.scrapers.request import KaiserRequest
+
+    notes = _notes_payload()
+    validation = _validate_payload()
+    if list_grant:
+        notes["noteList"][0]["reportGrant"] = list_grant
+    if validate_grant:
+        validation["reportGrant"] = validate_grant
+    mock_client, p = _patch_http([
+        httpx.Response(200, text=_csrf_html(_FAKE_CSRF_PD)),
+        httpx.Response(200, json=_detail_payload()),
+        httpx.Response(200, json=notes),
+        httpx.Response(200, text=_csrf_html(_FAKE_CSRF_NOTE)),
+        httpx.Response(200, json=validation),
+        httpx.Response(200, json=_hno_content_payload()),
+        httpx.Response(200, json=_avs_content_payload()),
+    ])
+    try:
+        await fetch_visit_notes(KaiserRequest(_make_store()), _FAKE_CSN)
+    finally:
+        p.stop()
+
+    assert mock_client.request.await_args_list[5].kwargs["json"].get("reportGrant") == expected
+
+
+@pytest.mark.asyncio
+async def test_fetch_visit_notes_logs_refused_note(caplog):
+    """A refusal is HTTP 200 with errorCode and no reportContent."""
+    from openkp.scrapers.request import KaiserRequest
+
+    _, p = _patch_http([
+        httpx.Response(200, text=_csrf_html(_FAKE_CSRF_PD)),
+        httpx.Response(200, json=_detail_payload()),
+        httpx.Response(200, json=_notes_payload()),
+        httpx.Response(200, text=_csrf_html(_FAKE_CSRF_NOTE)),
+        httpx.Response(200, json=_validate_payload()),
+        httpx.Response(200, json={"baseFontSize": 0, "errorCode": "NoSecurity"}),
+        httpx.Response(200, json=_avs_content_payload()),
+    ])
+    try:
+        response = await fetch_visit_notes(KaiserRequest(_make_store()), _FAKE_CSN)
+    finally:
+        p.stop()
+
+    assert response.notes[0].content_text is None
+    assert "NoSecurity" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_fetch_visit_notes_skips_validate_load_when_no_notes():
     """Visit with no clinical notes still returns the AVS."""
     from openkp.scrapers.request import KaiserRequest

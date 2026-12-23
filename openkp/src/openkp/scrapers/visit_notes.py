@@ -18,7 +18,8 @@ Server-side flow for the notes tool (one round trip per note):
   4. CSRF token (note referer, scoped per page) — once, reused per note
   5. for each note: ValidateVisitNote(csn, hnoID, hnoDAT, lrpID)
                     LoadReportContent(reportID=lrpID, contextID=hnoID,
-                                      contextDAT=hnoDAT, contextINI="HNO", csn)
+                                      contextDAT=hnoDAT, contextINI="HNO", csn,
+                                      reportGrant=<from Validate or noteList>)
   6. LoadReportContent(reportMnemonic="AMB_AVS", csn) — the rendered AVS
 
 The AVS PDF download is a separate two-hop chain inside its own tool:
@@ -181,7 +182,7 @@ async def fetch_visit_notes(client: KaiserRequest, csn: str) -> VisitNotesRespon
                 continue
 
             try:
-                await _post_json(
+                validation = await _post_json(
                     client, VALIDATE_NOTE_PATH,
                     body={
                         "csn": csn,
@@ -196,19 +197,26 @@ async def fetch_visit_notes(client: KaiserRequest, csn: str) -> VisitNotesRespon
                 logger.warning("ValidateVisitNote failed on note %s: %s", i, exc)
                 continue
 
+            body = {
+                "reportID": lrp_id,
+                "contextID": hno_id,
+                "contextDAT": hno_dat,
+                "contextINI": "HNO",
+                "csn": csn,
+                "isFullReportPage": False,
+                "uniqueClass": f"EID-{i:x}",
+                "nonce": secrets.token_hex(16),
+            }
+            # Kaiser issues a per-note grant and refuses the note without it:
+            # HTTP 200 with errorCode "NoSecurity" (live 2026-12-22).
+            grant = _str_or_none(validation.get("reportGrant")) or _str_or_none(raw_note.get("reportGrant"))
+            if grant:
+                body["reportGrant"] = grant
+
             try:
                 content_payload = await _post_json(
                     client, LOAD_REPORT_PATH,
-                    body={
-                        "reportID": lrp_id,
-                        "contextID": hno_id,
-                        "contextDAT": hno_dat,
-                        "contextINI": "HNO",
-                        "csn": csn,
-                        "isFullReportPage": False,
-                        "uniqueClass": f"EID-{i:x}",
-                        "nonce": secrets.token_hex(16),
-                    },
+                    body=body,
                     csrf=csrf_n, referer=note_referer,
                 )
             except Exception as exc:
@@ -216,6 +224,11 @@ async def fetch_visit_notes(client: KaiserRequest, csn: str) -> VisitNotesRespon
                 content_payload = {}
 
             html = _str_or_none(content_payload.get("reportContent")) if isinstance(content_payload, dict) else None
+            if html is None:
+                logger.warning(
+                    "LoadReportContent (HNO) returned no content on note %s (errorCode=%s)",
+                    i, content_payload.get("errorCode"),
+                )
             notes.append(VisitNote(
                 note_type=_str_or_none(raw_note.get("displayName")),
                 iso=_str_or_none(raw_note.get("iso")),

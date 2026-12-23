@@ -123,7 +123,9 @@ The AVS PDF dcsId lives at `avsInfo.avsSnapshots[0].dcsID`. When `avsSnapshots` 
       "iso": "2025-01-01T10:00:00-08:00",
       "isAddendum": false,
       "provider": { /* may be empty {} */ },
-      "isNoteSensitive": false
+      "isNoteSensitive": false,
+      "attachments": [],
+      "reportGrant": "<~1 KB token>"
     }
   ]
 }
@@ -157,11 +159,13 @@ Two important quirks:
   "noteISO": "2025-01-01T10:00:00-08:00",
   "displayName": "Progress Notes",
   "isNoteSensitive": false,
-  "isEncounterSensitive": false
+  "isEncounterSensitive": false,
+  "attachments": [],
+  "reportGrant": "<~1 KB token>"
 }
 ```
 
-This is an access check. We don't read the response body for routing — we just call it and proceed to `LoadReportContent`. If the call ever returns `success: false`, we'd need to handle that; not observed in any of our recon data.
+This is an access check that also returns the note's `reportGrant`, which `LoadReportContent` needs (first seen live 2026-12-22, notes loaded without it as late as 2026-12-16). If the call ever returns `success: false`, we'd need to handle that; not observed in any of our recon data.
 
 ## `POST /mychartcn/api/report-content/LoadReportContent`
 
@@ -180,9 +184,12 @@ This endpoint serves both clinical notes AND the AVS, with two distinct request 
   "csn":              "<CSN>",
   "isFullReportPage": false,
   "uniqueClass":      "EID-1",
-  "nonce":            "<random hex, regenerated per call>"
+  "nonce":            "<random hex, regenerated per call>",
+  "reportGrant":      "<from ValidateVisitNote, or noteList[i].reportGrant>"
 }
 ```
+
+Without `reportGrant`, Kaiser answers HTTP 200 with `{"baseFontSize": 0, "errorCode": "NoSecurity"}` and no `reportContent` (live 2026-12-22). Either copy of the grant works. The AVS variant doesn't need one.
 
 ### AVS variant (`reportMnemonic: "AMB_AVS"`)
 
